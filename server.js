@@ -1,75 +1,93 @@
 import express from 'express';
-import cors from 'cors';
+import fs from 'fs';
+import path from 'path';
 
 const app = express();
-app.use(cors());
-app.use(express.json());
-
 const PORT = process.env.PORT || 3000;
 const BOT_TOKEN = process.env.BOT_TOKEN || '';
-const OWNER_ID = Number(process.env.OWNER_ID || 787565751);
-const PARTNER_ID = Number(process.env.PARTNER_ID || 8549740949);
-const PIN_CODE = String(process.env.PIN_CODE || '2027');
+const PIN_CODE = process.env.PIN_CODE || '2027';
+const OWNER_ID = 787565751;
+const PARTNER_ID = 8549740949;
+const ALLOWED_IDS = new Set([OWNER_ID, PARTNER_ID]);
 
-const state = {
-  messages: [],
-  gifts: [],
-  diamonds: {
-    [String(OWNER_ID)]: 50,
-    [String(PARTNER_ID)]: 50
-  },
-  streaks: {
-    [String(OWNER_ID)]: 0,
-    [String(PARTNER_ID)]: 0,
-    gamesPlayed: 0
-  },
-  lastInviteAt: 0,
-  online: {}
-};
+const DATA_FILE = path.resolve('./nihola-state.json');
 
-function isAllowedUser(userId) {
-  const id = Number(userId);
-  return id === OWNER_ID || id === PARTNER_ID;
+app.use(express.json({ limit: '2mb' }));
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
+function defaultState() {
+  return {
+    messages: [],
+    gifts: [],
+    diamonds: { [String(OWNER_ID)]: 0, [String(PARTNER_ID)]: 0 },
+    streaks: { [String(OWNER_ID)]: 0, [String(PARTNER_ID)]: 0, gamesPlayed: 0 },
+    online: {}
+  };
 }
 
-async function sendTelegramMessage(chatId, text) {
-  if (!BOT_TOKEN || !chatId) return;
-  await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: chatId, text })
-  });
+function loadState() {
+  try {
+    if (!fs.existsSync(DATA_FILE)) return defaultState();
+    const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    return { ...defaultState(), ...parsed };
+  } catch {
+    return defaultState();
+  }
 }
+
+let state = loadState();
+function saveState() {
+  try {
+    fs.writeFileSync(DATA_FILE, JSON.stringify(state, null, 2));
+  } catch {}
+}
+
+function formatTime() {
+  return new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+}
+
+function isSafeHttps(url) {
+  try {
+    return new URL(url).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+app.get('/', (req, res) => {
+  res.json({ ok: true, service: 'nihola-server' });
+});
 
 app.post('/api/auth', (req, res) => {
   const { userId, name, pin } = req.body || {};
-  if (String(pin) !== PIN_CODE) {
-    return res.status(401).json({ ok: false, error: 'Неверный PIN-код' });
+  const uid = Number(userId);
+  if (String(pin || '').trim() !== String(PIN_CODE)) {
+    return res.status(401).json({ error: 'Неверный PIN-код' });
   }
-  if (!isAllowedUser(userId)) {
-    return res.status(403).json({ ok: false, error: 'Доступ закрыт' });
+  if (!ALLOWED_IDS.has(uid)) {
+    return res.status(403).json({ error: 'Доступ ограничен' });
   }
-  const id = Number(userId);
-  state.online[String(id)] = {
-    name: name || (id === OWNER_ID ? 'Админ' : 'Нихола'),
-    seenAt: Date.now()
-  };
-  res.json({ ok: true, role: id === OWNER_ID ? 'admin' : 'partner' });
+  const role = uid === OWNER_ID ? 'admin' : 'partner';
+  state.online[String(uid)] = { name: String(name || 'Игрок').slice(0, 40), seenAt: Date.now() };
+  saveState();
+  res.json({ ok: true, role });
 });
 
 app.get('/api/sync', (req, res) => {
-  const userId = Number(req.query.userId);
-  if (!isAllowedUser(userId)) return res.status(403).json({ ok: false });
-
-  state.online[String(userId)] = {
-    ...(state.online[String(userId)] || {}),
-    seenAt: Date.now()
-  };
-
+  const uid = Number(req.query.userId || OWNER_ID);
+  if (!ALLOWED_IDS.has(uid)) {
+    return res.status(403).json({ error: 'Доступ ограничен' });
+  }
   res.json({
     ok: true,
-    messages: state.messages.slice(-120),
-    gifts: state.gifts.slice(-60),
+    messages: state.messages,
+    gifts: state.gifts,
     diamonds: state.diamonds,
     streaks: state.streaks,
     online: state.online
@@ -77,85 +95,122 @@ app.get('/api/sync', (req, res) => {
 });
 
 app.post('/api/chat', (req, res) => {
-  const { userId, sender, text, channel } = req.body || {};
-  if (!isAllowedUser(userId) || !text?.trim()) return res.status(400).json({ ok: false });
-
+  const { userId, sender, text, channel, mediaType, mediaUrl, ts } = req.body || {};
+  const uid = Number(userId);
+  if (!ALLOWED_IDS.has(uid)) {
+    return res.status(403).json({ error: 'Доступ ограничен' });
+  }
+  const cleanText = String(text || '').trim().slice(0, 1000);
+  const safeUrl = mediaUrl && isSafeHttps(mediaUrl) ? String(mediaUrl).trim() : null;
+  if (!cleanText && !safeUrl) {
+    return res.status(400).json({ error: 'Пустое сообщение' });
+  }
   const msg = {
-    id: Date.now() + '-' + Math.random().toString(36).slice(2, 6),
-    sender: sender || (Number(userId) === OWNER_ID ? 'Админ' : 'Нихола'),
-    text: String(text).trim().slice(0, 500),
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    userId: uid,
+    sender: String(sender || 'Игрок').slice(0, 40),
+    text: cleanText,
     channel: channel === 'game' ? 'game' : 'main',
-    time: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
+    mediaType: safeUrl ? (mediaType === 'video' ? 'video' : 'gif') : null,
+    mediaUrl: safeUrl,
+    ts: Number(ts) || Date.now(),
+    time: formatTime()
   };
   state.messages.push(msg);
-  res.json({ ok: true, msg });
+  if (state.messages.length > 300) state.messages = state.messages.slice(-300);
+  saveState();
+  res.json({ ok: true, message: msg });
 });
 
-app.post('/api/gift', async (req, res) => {
-  const { userId, giftTitle, price } = req.body || {};
-  const id = Number(userId);
-  const cost = Number(price || 0);
-  if (!isAllowedUser(id) || !giftTitle || cost <= 0) return res.status(400).json({ ok: false });
-
-  const current = state.diamonds[String(id)] || 0;
-  if (current < cost) {
-    return res.status(400).json({ ok: false, error: 'Недостаточно бриллиантов' });
+app.post('/api/chat/clear', (req, res) => {
+  const { userId, channel } = req.body || {};
+  const uid = Number(userId);
+  if (!ALLOWED_IDS.has(uid)) {
+    return res.status(403).json({ error: 'Доступ ограничен' });
   }
+  if (channel === 'all') {
+    state.messages = [];
+  } else if (channel === 'game' || channel === 'main') {
+    state.messages = state.messages.filter(m => m.channel !== channel);
+  }
+  saveState();
+  res.json({ ok: true });
+});
 
-  state.diamonds[String(id)] = current - cost;
-  const senderName = id === OWNER_ID ? 'Админ' : 'Нихола';
+app.post('/api/gift', (req, res) => {
+  const { userId, giftTitle, price } = req.body || {};
+  const uid = Number(userId);
+  const cost = Math.max(1, Number(price) || 0);
+  if (!ALLOWED_IDS.has(uid)) {
+    return res.status(403).json({ error: 'Доступ ограничен' });
+  }
+  const current = state.diamonds[String(uid)] ?? 0;
+  if (current < cost) {
+    return res.status(400).json({ error: 'Недостаточно бриллиантов' });
+  }
+  state.diamonds[String(uid)] = current - cost;
   const gift = {
-    id: Date.now(),
-    from: senderName,
-    giftTitle,
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    from: uid === OWNER_ID ? 'Владелец' : 'Нихола',
+    giftTitle: String(giftTitle || 'Подарок').slice(0, 60),
     price: cost,
-    time: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
+    time: formatTime()
   };
   state.gifts.push(gift);
-
-  const targetId = id === OWNER_ID ? PARTNER_ID : OWNER_ID;
-  await sendTelegramMessage(targetId, `💎 «Нихола»: подарок «${giftTitle}» (${cost} 💎) от ${senderName}`);
+  saveState();
   res.json({ ok: true, gift, diamonds: state.diamonds });
 });
 
 app.post('/api/admin/diamonds', (req, res) => {
   const { adminId, targetUserId, amount } = req.body || {};
-  if (Number(adminId) !== OWNER_ID) return res.status(403).json({ ok: false, error: 'Только для админа' });
-
-  const target = Number(targetUserId);
-  const delta = Number(amount);
-  if (!isAllowedUser(target) || !Number.isFinite(delta)) {
-    return res.status(400).json({ ok: false, error: 'Неверные данные' });
+  if (Number(adminId) !== OWNER_ID) {
+    return res.status(403).json({ error: 'Только для администратора' });
   }
-
-  const key = String(target);
-  state.diamonds[key] = Math.max(0, (state.diamonds[key] || 0) + delta);
+  const target = String(Number(targetUserId));
+  const delta = Number(amount) || 0;
+  state.diamonds[target] = Math.max(0, (state.diamonds[target] ?? 0) + delta);
+  saveState();
   res.json({ ok: true, diamonds: state.diamonds });
 });
 
 app.post('/api/streak/win', (req, res) => {
   const { userId, winnerId } = req.body || {};
-  if (!isAllowedUser(userId) || !isAllowedUser(winnerId)) return res.status(403).json({ ok: false });
-
-  const wKey = String(Number(winnerId));
-  const lKey = String(Number(winnerId) === OWNER_ID ? PARTNER_ID : OWNER_ID);
-  state.streaks[wKey] = (state.streaks[wKey] || 0) + 1;
-  state.streaks[lKey] = 0;
-  state.streaks.gamesPlayed += 1;
+  const uid = Number(userId);
+  const wid = Number(winnerId || userId);
+  if (!ALLOWED_IDS.has(uid)) {
+    return res.status(403).json({ error: 'Доступ ограничен' });
+  }
+  state.streaks[String(wid)] = (state.streaks[String(wid)] ?? 0) + 1;
+  state.streaks.gamesPlayed = (state.streaks.gamesPlayed ?? 0) + 1;
+  saveState();
   res.json({ ok: true, streaks: state.streaks });
 });
 
 app.post('/api/invite', async (req, res) => {
   const { userId, name } = req.body || {};
-  if (!isAllowedUser(userId)) return res.status(403).json({ ok: false });
-
-  const now = Date.now();
-  if (now - state.lastInviteAt < 30_000) {
-    return res.status(429).json({ ok: false, error: 'Подожди 30 секунд' });
+  const uid = Number(userId);
+  if (!ALLOWED_IDS.has(uid)) {
+    return res.status(403).json({ error: 'Доступ ограничен' });
   }
-  state.lastInviteAt = now;
-  await sendTelegramMessage(OWNER_ID, `♟️ ${name || 'Нихола'} зовёт играть в «Нихола»!`);
-  res.json({ ok: true });
+  const targetId = uid === OWNER_ID ? PARTNER_ID : OWNER_ID;
+  if (!BOT_TOKEN) {
+    return res.json({ ok: true, note: 'BOT_TOKEN не задан на сервере' });
+  }
+  try {
+    await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: targetId,
+        text: `${name || 'Игрок'} зовёт в игру в «Зимнем выпуске»!`
+      })
+    });
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'Не удалось отправить уведомление' });
+  }
 });
 
-app.listen(PORT, () => console.log(`Nihola server running on ${PORT}`));
+app.listen(PORT, () => {
+  console.log(`nihola-server listening on ${PORT}`);
+});
